@@ -1,0 +1,37 @@
+﻿# --- Secrets ---
+.env
+*.env
+Backend/.env
+**/.env
+
+# --- Backend / Node ---
+Backend/node_modules/
+Backend/dist/
+node_modules/
+
+# --- Frontend / Flutter ---
+Frontend/.dart_tool/
+Frontend/build/
+Frontend/.flutter-plugins
+Frontend/.flutter-plugins-dependencies
+Frontend/android/.gradle/
+Frontend/android/local.properties
+Frontend/ios/Pods/
+Frontend/ios/.symlinks/
+Frontend/ios/Flutter/Generated.xcconfig
+Frontend/ios/Flutter/flutter_export_environment.sh
+
+# --- Repomix / Temp ---
+repomix-output.xml
+repomix-lib.xml
+repomix-flutter.xml
+test-overpass.js
+test-overpass.mjs
+diagnose-overpass.mjs
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
