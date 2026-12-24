@@ -57,7 +57,7 @@ class ApiService {
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode(body),
           )
-          .timeout(const Duration(seconds: 90)); // ⚡ increased
+          .timeout(const Duration(seconds: 90));
 
       final data = jsonDecode(response.body) as Map<String, dynamic>;
 
@@ -81,6 +81,33 @@ class ApiService {
       debugPrint('API Error (optimizeRoute): $e');
       return {'success': false, 'message': 'Connection error: $e'};
     }
+  }
+
+  /// Route for the rest of a journey; [stops] stay in the order given.
+  /// Returns null if the server could not provide one.
+  static Future<Map<String, dynamic>?> reroute({
+    required Map<String, double> origin,
+    double? heading,
+    required String travelMode,
+    required String objective,
+    required List<Map<String, double>> stops,
+  }) async {
+    final response = await http
+        .post(
+          Uri.parse('$baseUrl/routes/reroute'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'origin': origin,
+            if (heading != null) 'heading': heading,
+            'travelMode': travelMode,
+            'objective': objective,
+            'stops': stops,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) return null;
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return data['data'] as Map<String, dynamic>?;
   }
 
   static Future<Map<String, dynamic>> getNearbyPlaces({

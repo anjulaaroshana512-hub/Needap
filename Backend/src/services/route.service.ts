@@ -1,6 +1,6 @@
 import { geocode } from './geocode.service.js';
 import { findNearbyPlaces, PlaceResult } from './places.service.js';
-import { Coord, computeRoute, modeToGoogle } from './routes.service.js';
+import { Coord, computeRoutes, parseSecs } from './routes.service.js';
 
 export interface RouteRequestData {
   userId?: string;
@@ -33,11 +33,6 @@ function haversineMeters(a: Coord, b: Coord): number {
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
   return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(s))));
-}
-
-function parseSecs(d?: string): number {
-  if (!d) return 0;
-  return parseInt(d.replace('s', ''), 10) || 0;
 }
 
 function nearestNeighborOrder(
@@ -196,31 +191,16 @@ export class RouteService {
       lng: p.lng,
     }));
 
-    const googleMode = modeToGoogle(travelMode);
-    const isDrive = googleMode === 'DRIVE' || googleMode === 'TWO_WHEELER';
-
-    // 6. ✅ Route 1 + Route 2 PARALLEL
+    // 6. One request returns both the fastest and the shorter-distance route.
     const routeStart = Date.now();
-    const [distanceRoute, timeRoute] = await Promise.all([
-      computeRoute({
-        origin,
-        destination: finalDest,
-        intermediates: intermediateCoords,
-        travelMode,
-        routingPreference: isDrive ? 'TRAFFIC_UNAWARE' : undefined,
-        optimizeWaypointOrder: false,
-        departureTime,
-      }),
-      computeRoute({
-        origin,
-        destination: finalDest,
-        intermediates: intermediateCoords,
-        travelMode,
-        routingPreference: isDrive ? 'TRAFFIC_AWARE' : undefined,
-        optimizeWaypointOrder: false,
-        departureTime,
-      }),
-    ]);
+    const { shortest: distanceRoute, fastest: timeRoute } = await computeRoutes({
+      origin,
+      destination: finalDest,
+      intermediates: intermediateCoords,
+      travelMode,
+      departureTime,
+      includeShorter: true,
+    });
     console.log(`[route] Routes API done in ${Date.now() - routeStart}ms`);
     console.log(`[route] TOTAL done in ${Date.now() - startTime}ms`);
 
@@ -293,6 +273,8 @@ export class RouteService {
           trafficDelayMins != null ? `${trafficDelayMins} mins` : 'N/A',
         estimatedCost: 'N/A (Demo key: fuel API not available)',
         geometry: res.encodedPolyline || '',
+        durationSeconds: durationSecs,
+        legs: res.legs,
         isBestValue,
       };
     };
@@ -304,7 +286,7 @@ export class RouteService {
       routes: [
         buildRouteObj(
           'distance',
-          'Shorter Route (Distance / No-Traffic)',
+          'Shorter Route (Distance)',
           distanceRoute,
           intermediatePlaces,
           false

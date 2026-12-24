@@ -6,6 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:google_polyline_algorithm/google_polyline_algorithm.dart';
 import 'package:geolocator/geolocator.dart';
+import '../navigation/navigation_session.dart';
+import '../navigation/route_tracker.dart';
+import '../services/api_service.dart';
 
 const Color _kUserArrowBlue = Color(0xFF29B6F6);
 
@@ -182,6 +185,14 @@ class _MapScreenState extends State<MapScreen> {
   Set<Polyline> _polylines = {};
   Set<Marker> _markers = {};
 
+  NavigationSession? _session;
+  Timer? _gpsTimer;
+  DateTime? _lastFixAt;
+  bool _gpsWeak = false;
+  bool _follow = true;
+  bool _starting = false;
+  double _cameraBearing = 0;
+
   static const Color accentTeal = Color(0xFF0F7F86);
   static const Color textDark = Color(0xFF1E293B);
   static const Color textMuted = Color(0xFF64748B);
@@ -209,6 +220,8 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   void dispose() {
+    _session?.close();
+    _gpsTimer?.cancel();
     _positionSub?.cancel();
     super.dispose();
   }
@@ -238,7 +251,7 @@ class _MapScreenState extends State<MapScreen> {
         loc = _colomboDefault;
       }
 
-      if (!mounted) return;
+      if (!mounted || _starting || _session != null) return;
       setState(() {
         _currentLocation = loc;
         _currentHeading =
@@ -249,6 +262,8 @@ class _MapScreenState extends State<MapScreen> {
       await _rebuildRouteVisuals();
       await _updateUserScreenPosition();
 
+      if (!mounted || _starting || _session != null) return;
+      await _positionSub?.cancel();
       _positionSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
@@ -618,6 +633,276 @@ class _MapScreenState extends State<MapScreen> {
     return '${cat.substring(0, 14)}…';
   }
 
+  /// The one visible route, plus dashed links to stops set back from the road.
+  List<Polyline> _routePolylines(
+    List<LatLng> points,
+    List waypoints, {
+    int from = 0,
+  }) {
+    if (points.isEmpty) return [];
+    final lines = <Polyline>[
+      Polyline(
+        polylineId: const PolylineId('main_route_outline'),
+        points: points,
+        width: 8,
+        color: Colors.black.withValues(alpha: 0.5),
+      ),
+      Polyline(
+        polylineId: const PolylineId('main_route'),
+        points: points,
+        width: 5,
+        color: const Color(0xFF00E5FF),
+      ),
+    ];
+    for (int idx = from; idx < waypoints.length; idx++) {
+      final wp = _waypointLatLng(waypoints[idx]);
+      LatLng nearest = points.first;
+      double best = double.infinity;
+      for (final p in points) {
+        final d = _haversineMeters(p, wp);
+        if (d < best) {
+          best = d;
+          nearest = p;
+        }
+      }
+      if (best > 6) {
+        lines.add(
+          Polyline(
+            polylineId: PolylineId('connector_$idx'),
+            points: [nearest, wp],
+            width: 3,
+            color: const Color(0xFF00E5FF),
+            patterns: [PatternItem.dash(4), PatternItem.gap(4)],
+          ),
+        );
+      }
+    }
+    return lines;
+  }
+
+  LatLng _waypointLatLng(dynamic waypoint) => LatLng(
+        (waypoint['lat'] as num).toDouble(),
+        (waypoint['lng'] as num).toDouble(),
+      );
+
+  // ---------------- Live navigation ----------------
+
+  Future<void> _startNavigation() async {
+    final route = _selectedRoute;
+    if (route == null || _starting || _session != null) return;
+    final waypoints = (route['waypoints'] as List?) ?? [];
+    final path = _decodePolyline((route['geometry'] as String?) ?? '');
+    if (waypoints.isEmpty || path.length < 2) return;
+
+    _starting = true;
+    try {
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        perm = await Geolocator.requestPermission();
+      }
+      if (!await Geolocator.isLocationServiceEnabled() ||
+          perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+              content: Text('Turn on location access to start navigation.')));
+        }
+        return;
+      }
+      await _positionSub?.cancel();
+      if (!mounted) return;
+
+      final stops = [
+        for (final w in waypoints)
+          GeoPoint(_waypointLatLng(w).latitude, _waypointLatLng(w).longitude),
+      ];
+      late final NavigationSession session;
+      session = NavigationSession(
+        initial: RoutePlan(
+          [for (final p in path) GeoPoint(p.latitude, p.longitude)],
+          _parseLegs(route['legs']),
+          (route['durationSeconds'] as num?)?.toDouble() ?? 0,
+        ),
+        allStops: stops,
+        fetch: (origin, heading, remaining) async {
+          final data = await ApiService.reroute(
+            origin: {'lat': origin.lat, 'lng': origin.lng},
+            heading: heading,
+            travelMode: (route['travelMode'] ?? 'Car').toString(),
+            objective: route['routeId'] == 'distance' ? 'shortest' : 'fastest',
+            stops: [
+              for (final s in remaining) {'lat': s.lat, 'lng': s.lng},
+            ],
+          );
+          if (data == null) return null;
+          return RoutePlan(
+            [
+              for (final p in _decodePolyline(data['geometry'] as String))
+                GeoPoint(p.latitude, p.longitude),
+            ],
+            _parseLegs(data['legs']),
+            (data['durationSeconds'] as num).toDouble(),
+          );
+        },
+        onRouteChanged: () {
+          if (mounted && _session == session) _renderNavigation();
+        },
+      );
+
+      setState(() {
+        _session = session;
+        _follow = true;
+        _lastFixAt = DateTime.now();
+      });
+      _renderNavigation();
+
+      _positionSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.bestForNavigation,
+          distanceFilter: 0,
+        ),
+      ).listen(_onNavigationFix, onError: (e) {
+        debugPrint('Location stream error: $e');
+        if (mounted) setState(() => _gpsWeak = true);
+      });
+
+      _gpsTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        final weak = DateTime.now().difference(_lastFixAt!).inSeconds >= 15;
+        if (mounted && weak != _gpsWeak) setState(() => _gpsWeak = weak);
+      });
+    } finally {
+      _starting = false;
+    }
+  }
+
+  List<RouteLeg> _parseLegs(dynamic legs) => [
+        for (final l in (legs as List?) ?? [])
+          RouteLeg(
+            (l['distanceMeters'] as num).toDouble(),
+            (l['durationSeconds'] as num).toDouble(),
+          ),
+      ];
+
+  Future<void> _onNavigationFix(Position p) async {
+    final session = _session;
+    if (session == null || !mounted) return;
+    final before = session.completedStops;
+    final pending = session.onFix(
+        GpsFix(GeoPoint(p.latitude, p.longitude), p.accuracy, p.timestamp));
+    // onFix filters synchronously; a reroute, if any, continues in the background.
+    final usable = session.filter.accepts(p.timestamp);
+    if (usable) {
+      _lastFixAt = DateTime.now();
+      setState(() {
+        _gpsWeak = false;
+        // Raw position: it is never moved onto the road.
+        _currentLocation = LatLng(p.latitude, p.longitude);
+        _currentHeading = session.filter.heading ?? _currentHeading;
+      });
+      _renderNavigation(markersChanged: session.completedStops != before);
+      if (_follow) {
+        await _mapController?.animateCamera(
+          CameraUpdate.newCameraPosition(CameraPosition(
+            target: _currentLocation,
+            zoom: 17,
+            tilt: 45,
+            bearing: _currentHeading,
+          )),
+        );
+      }
+      await _updateUserScreenPosition();
+    }
+    await pending;
+    if (mounted && _session == session) setState(() {});
+  }
+
+  void _renderNavigation({bool markersChanged = false}) {
+    final session = _session;
+    if (session == null) return;
+    final tracker = session.tracker;
+    final matched = tracker.matched;
+    // While on the route, hide the part already driven.
+    final points = [
+      if (matched != null) LatLng(matched.lat, matched.lng),
+      for (final p
+          in tracker.path.skip(matched != null ? tracker.segment + 1 : 0))
+        LatLng(p.lat, p.lng),
+    ];
+    final waypoints = (_selectedRoute?['waypoints'] as List?) ?? [];
+    setState(() {
+      _polylines =
+          _routePolylines(points, waypoints, from: session.completedStops)
+              .toSet();
+      if (markersChanged) {
+        _markers = _markers.map((m) {
+          final id = m.markerId.value;
+          final done = id.startsWith('waypoint_') &&
+              int.parse(id.substring(9)) < session.completedStops;
+          return done ? m.copyWith(alphaParam: 0.45) : m;
+        }).toSet();
+      }
+    });
+  }
+
+  Future<void> _stopNavigation() async {
+    _session?.close();
+    _gpsTimer?.cancel();
+    await _positionSub?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _session = null;
+      _gpsWeak = false;
+    });
+    await _rebuildRouteVisuals();
+    await _initLocation();
+  }
+
+  Widget _navigationPanel() {
+    final session = _session;
+    String? status;
+    if (session != null) {
+      if (session.arrived) {
+        status = 'You have arrived.';
+      } else if (_gpsWeak) {
+        status = 'Waiting for GPS signal…';
+      } else if (session.rerouting) {
+        status = 'Updating route…';
+      } else if (session.failed) {
+        status = 'Could not update the route. Retrying.';
+      } else {
+        final km = session.tracker.remainingMeters / 1000;
+        final mins = (session.tracker.remainingSeconds / 60).ceil();
+        status = '${km.toStringAsFixed(1)} km · $mins mins left · '
+            'Stop ${session.completedStops + 1} of ${session.allStops.length}';
+      }
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (status != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(status,
+                  style: const TextStyle(
+                      color: textDark, fontWeight: FontWeight.w600)),
+            ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: accentTeal,
+              foregroundColor: Colors.white,
+              elevation: 0,
+            ),
+            icon: Icon(session == null ? Icons.navigation : Icons.close),
+            label: Text(session == null ? 'Start' : 'End navigation'),
+            onPressed: session == null ? _startNavigation : _stopNavigation,
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _rebuildRouteVisuals() async {
     final route = _selectedRoute;
     final newPolylines = <Polyline>[];
@@ -644,23 +929,9 @@ class _MapScreenState extends State<MapScreen> {
     final polylinePoints =
         _decodePolyline((route['geometry'] as String?) ?? '');
 
+    newPolylines.addAll(_routePolylines(polylinePoints, waypoints));
+
     if (polylinePoints.isNotEmpty) {
-      newPolylines.add(
-        Polyline(
-          polylineId: const PolylineId('main_route_outline'),
-          points: polylinePoints,
-          width: 8,
-          color: Colors.black.withValues(alpha: 0.5),
-        ),
-      );
-      newPolylines.add(
-        Polyline(
-          polylineId: const PolylineId('main_route'),
-          points: polylinePoints,
-          width: 5,
-          color: const Color(0xFF00E5FF),
-        ),
-      );
       allPoints.addAll(polylinePoints);
 
       newMarkers.add(
@@ -681,32 +952,8 @@ class _MapScreenState extends State<MapScreen> {
       final wpLatLng = LatLng(lat, lng);
       allPoints.add(wpLatLng);
 
-      if (polylinePoints.isNotEmpty) {
-        LatLng nearest = polylinePoints.first;
-        double best = double.infinity;
-        for (final p in polylinePoints) {
-          final d = _haversineMeters(p, wpLatLng);
-          if (d < best) {
-            best = d;
-            nearest = p;
-          }
-        }
-        if (best > 6) {
-          newPolylines.add(
-            Polyline(
-              polylineId: PolylineId('connector_$idx'),
-              points: [nearest, wpLatLng],
-              width: 3,
-              color: const Color(0xFF00E5FF),
-              patterns: [PatternItem.dash(4), PatternItem.gap(4)],
-            ),
-          );
-        }
-      }
-
       final name = (map['name'] ?? 'Stop').toString();
-      final category =
-          (map['category'] ?? map['needName'] ?? '').toString();
+      final category = (map['category'] ?? map['needName'] ?? '').toString();
       final rating = map['rating'];
       final order = (map['order'] as int?) ?? (idx + 1);
       final isFirst = map['isFirstStop'] == true || order == 1;
@@ -957,6 +1204,13 @@ class _MapScreenState extends State<MapScreen> {
           IconButton(
             icon: const Icon(Icons.my_location),
             onPressed: () async {
+              if (_session != null) {
+                _follow = true;
+                await _mapController?.animateCamera(
+                  CameraUpdate.newLatLngZoom(_currentLocation, 17),
+                );
+                return;
+              }
               final pts =
                   _decodePolyline((route?['geometry'] as String?) ?? '');
               if (pts.isNotEmpty) {
@@ -973,30 +1227,35 @@ class _MapScreenState extends State<MapScreen> {
       ),
       body: Stack(
         children: [
-          GoogleMap(
-            initialCameraPosition: CameraPosition(
-              target: _initialTarget(),
-              zoom: 14,
+          // Touching the map pauses camera follow; the location button resumes.
+          Listener(
+            onPointerDown: (_) => _follow = false,
+            child: GoogleMap(
+              initialCameraPosition: CameraPosition(
+                target: _initialTarget(),
+                zoom: 14,
+              ),
+              style: _darkMapStyle,
+              onMapCreated: (controller) async {
+                _mapController = controller;
+                await _rebuildRouteVisuals();
+                await _updateUserScreenPosition();
+              },
+              onCameraMove: (position) {
+                _cameraBearing = position.bearing;
+                _updateUserScreenPosition();
+              },
+              onCameraIdle: () {
+                _updateUserScreenPosition();
+              },
+              markers: _markers,
+              polylines: _polylines,
+              myLocationEnabled: false,
+              myLocationButtonEnabled: false,
+              zoomControlsEnabled: false,
+              compassEnabled: true,
+              mapToolbarEnabled: false,
             ),
-            style: _darkMapStyle, // ✅ Dark Map Style
-            onMapCreated: (controller) async {
-              _mapController = controller;
-              await _rebuildRouteVisuals();
-              await _updateUserScreenPosition();
-            },
-            onCameraMove: (_) {
-              _updateUserScreenPosition();
-            },
-            onCameraIdle: () {
-              _updateUserScreenPosition();
-            },
-            markers: _markers,
-            polylines: _polylines,
-            myLocationEnabled: false,
-            myLocationButtonEnabled: false,
-            zoomControlsEnabled: false,
-            compassEnabled: true,
-            mapToolbarEnabled: false,
           ),
 
           if (_userScreenOffset != null)
@@ -1009,14 +1268,16 @@ class _MapScreenState extends State<MapScreen> {
                   height: 68,
                   child: CustomPaint(
                     painter: _UserArrowPainter(
-                      headingDeg: _currentHeading,
+                      headingDeg: _currentHeading - _cameraBearing,
                     ),
                   ),
                 ),
               ),
             ),
 
-          if (widget.allRoutes != null && widget.allRoutes!.length > 1)
+          if (_session == null &&
+              widget.allRoutes != null &&
+              widget.allRoutes!.length > 1)
             Positioned(
               top: 12,
               left: 12,
@@ -1101,6 +1362,7 @@ class _MapScreenState extends State<MapScreen> {
                                 color: Colors.orange, fontSize: 12),
                           ),
                         ),
+                      _navigationPanel(),
                     ],
                   ),
                 ),

@@ -1,20 +1,21 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { RouteService } from '../services/route.service.js';
+import { computeRoutes, parseSecs, Coord } from '../services/routes.service.js';
 import Route from '../models/Route.js';
 
 const VALID_MODES = ['Car', 'Bike', 'Walk', 'Van', 'Three-Wheeler'] as const;
 
 export const saveAndOptimizeRoute = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { 
-      userId, 
-      selectedStops, 
-      travelMode, 
-      initialDestination, 
+    const {
+      userId,
+      selectedStops,
+      travelMode,
+      initialDestination,
       origin,
       minRating = 0,
-      openNowOnly = true 
+      openNowOnly = true,
     } = req.body;
 
     // Validate stops
@@ -51,7 +52,9 @@ export const saveAndOptimizeRoute = async (req: Request, res: Response): Promise
     if (mongoose.connection.readyState === 1) {
       try {
         // route එකේ පළවෙනි එක (Time-Optimized) DB එකේ save කරනවා
-        const bestRoute = optimizationResult.routes.find((r: any) => r.isBestValue) || optimizationResult.routes[0];
+        const bestRoute =
+          optimizationResult.routes.find((r: any) => r.isBestValue) ||
+          optimizationResult.routes[0];
         const orderedStopsNames = bestRoute.waypoints.map((w: any) => w.name);
 
         const savedRoute = await new Route({
@@ -82,6 +85,70 @@ export const saveAndOptimizeRoute = async (req: Request, res: Response): Promise
     const msg = error instanceof Error ? error.message : 'Internal Server Error';
     console.error('Error optimizing route:', error);
     res.status(500).json({ success: false, message: msg });
+  }
+};
+
+const isCoord = (c: any): c is Coord =>
+  Number.isFinite(c?.lat) &&
+  Number.isFinite(c?.lng) &&
+  Math.abs(c.lat) <= 90 &&
+  Math.abs(c.lng) <= 180;
+
+// Per-client throttle, so a faulty client cannot run up the Routes API bill.
+const REROUTE_MIN_INTERVAL_MS = 8000;
+const lastReroute = new Map<string, number>();
+
+/**
+ * Recalculates the rest of an active journey from the current position.
+ * Stops are visited in the order given; nothing is searched or reordered.
+ */
+export const reroute = async (req: Request, res: Response): Promise<void> => {
+  const { origin, heading, travelMode, objective, stops } = req.body ?? {};
+
+  if (
+    !isCoord(origin) ||
+    !VALID_MODES.includes(travelMode) ||
+    !Array.isArray(stops) ||
+    stops.length < 1 ||
+    stops.length > 26 ||
+    !stops.every(isCoord)
+  ) {
+    res.status(400).json({ success: false, message: 'Invalid reroute request.' });
+    return;
+  }
+
+  const client = req.ip ?? 'unknown';
+  const now = Date.now();
+  if (now - (lastReroute.get(client) ?? 0) < REROUTE_MIN_INTERVAL_MS) {
+    res.status(429).json({ success: false, message: 'Rerouting too often.' });
+    return;
+  }
+  if (lastReroute.size > 10000) lastReroute.clear();
+  lastReroute.set(client, now);
+
+  try {
+    const shortest = objective === 'shortest';
+    const routes = await computeRoutes({
+      origin,
+      destination: stops[stops.length - 1],
+      intermediates: stops.slice(0, -1),
+      travelMode,
+      heading: Number.isFinite(heading) ? heading : undefined,
+      includeShorter: shortest,
+    });
+    const route = shortest ? routes.shortest : routes.fastest;
+    res.json({
+      success: true,
+      data: {
+        geometry: route.encodedPolyline ?? '',
+        distanceMeters: route.distanceMeters,
+        durationSeconds: parseSecs(route.duration),
+        legs: route.legs,
+      },
+    });
+  } catch (error) {
+    console.error('Error rerouting:', error instanceof Error ? error.message : error);
+    res.status(502).json({ success: false, message: 'Could not recalculate the route.' });
   }
 };
 
