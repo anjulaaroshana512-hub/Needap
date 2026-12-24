@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:google_polyline_algorithm/google_polyline_algorithm.dart';
@@ -263,7 +264,9 @@ class _MapScreenState extends State<MapScreen> {
           }
         });
         _updateUserScreenPosition();
-        _rebuildRouteVisuals();
+        // Route markers don't depend on the user's position. Rebuilding here
+        // redrew every icon and reset the user's zoom every few metres.
+        if (_selectedRoute == null) _rebuildRouteVisuals();
       });
     } catch (e) {
       debugPrint('Location error: $e');
@@ -285,7 +288,11 @@ class _MapScreenState extends State<MapScreen> {
     try {
       final coord = await controller.getScreenCoordinate(_currentLocation);
       if (!mounted) return;
-      final newOffset = Offset(coord.x.toDouble(), coord.y.toDouble());
+      // Android reports physical pixels; iOS and web report logical pixels.
+      final ratio = !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+          ? MediaQuery.devicePixelRatioOf(context)
+          : 1.0;
+      final newOffset = Offset(coord.x / ratio, coord.y / ratio);
       if (_userScreenOffset == null ||
           (_userScreenOffset! - newOffset).distance > 0.5) {
         setState(() => _userScreenOffset = newOffset);
@@ -356,6 +363,39 @@ class _MapScreenState extends State<MapScreen> {
     return Icons.place;
   }
 
+  // Marker size on screen, relative to the drawing coordinates used below.
+  // At 0.8 the waypoint pin is about 27 x 44 logical pixels, close to the
+  // default Google Maps pin.
+  static const double _markerScale = 0.8;
+
+  // Renders a drawing at the device's pixel density (sharp), and tells the map
+  // its logical size (same on-screen size on Android, iOS and web).
+  Future<BitmapDescriptor> _toMarkerIcon(
+    ui.PictureRecorder recorder,
+    double width,
+    double height,
+    double pixelRatio,
+  ) async {
+    final drawing = recorder.endRecording();
+    final scaled = ui.PictureRecorder();
+    Canvas(scaled)
+      ..scale(_markerScale * pixelRatio)
+      ..drawPicture(drawing);
+    final img = await scaled.endRecording().toImage(
+          (width * _markerScale * pixelRatio).round(),
+          (height * _markerScale * pixelRatio).round(),
+        );
+    final data = await img.toByteData(format: ui.ImageByteFormat.png);
+    return BitmapDescriptor.bytes(
+      data!.buffer.asUint8List(),
+      width: width * _markerScale,
+      height: height * _markerScale,
+    );
+  }
+
+  double get _pixelRatio => WidgetsBinding
+      .instance.platformDispatcher.views.first.devicePixelRatio;
+
   Future<BitmapDescriptor> _createOriginPinBitmap() async {
     const double width = 40;
     const double height = 52;
@@ -406,10 +446,7 @@ class _MapScreenState extends State<MapScreen> {
       Offset((width - tp.width) / 2, height * 0.38 - tp.height / 2),
     );
 
-    final picture = recorder.endRecording();
-    final img = await picture.toImage(width.toInt(), height.toInt());
-    final data = await img.toByteData(format: ui.ImageByteFormat.png);
-    return BitmapDescriptor.fromBytes(data!.buffer.asUint8List());
+    return _toMarkerIcon(recorder, width, height, _pixelRatio);
   }
 
   Future<BitmapDescriptor> _createPlaceMarkerBitmap({
@@ -573,10 +610,7 @@ class _MapScreenState extends State<MapScreen> {
       rateTp.paint(canvas, Offset(badgeLeft + 6, 40));
     }
 
-    final picture = recorder.endRecording();
-    final img = await picture.toImage(width.toInt(), height.toInt());
-    final data = await img.toByteData(format: ui.ImageByteFormat.png);
-    return BitmapDescriptor.fromBytes(data!.buffer.asUint8List());
+    return _toMarkerIcon(recorder, width, height, _pixelRatio);
   }
 
   String _shortCategory(String cat) {
