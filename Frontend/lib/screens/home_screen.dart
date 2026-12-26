@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/category_model.dart';
 import 'waypoints_screen.dart';
+import '../models/nearby_place.dart';
+import '../widgets/nearby_places_sheet.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -13,6 +15,31 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   String _selectedVehicle = 'Car';
   final List<String> _selectedSubCategories = [];
+  final Map<String, NearbyPlace> _selectedPlaces = {};
+
+  Future<void> _pickPlace(SubCategoryItem sub) async {
+    final place = await showModalBottomSheet<NearbyPlace>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => NearbyPlacesSheet(
+          subcategory: sub.title, current: _selectedPlaces[sub.title]),
+    );
+    if (place == null || !mounted) return;
+    final duplicate = _selectedPlaces.entries
+        .any((e) => e.key != sub.title && e.value.placeId == place.placeId);
+    if (duplicate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${place.name} is already in your journey.')));
+      return;
+    }
+    setState(() {
+      sub.isSelected = true;
+      _selectedPlaces[sub.title] = place;
+      if (!_selectedSubCategories.contains(sub.title)) {
+        _selectedSubCategories.add(sub.title);
+      }
+    });
+  }
   final TextEditingController _searchController = TextEditingController();
 
   // Banner State & Controllers
@@ -353,26 +380,21 @@ class _HomeScreenState extends State<HomeScreen> {
                       itemCount: category.subCategories.length,
                       itemBuilder: (context, index) {
                         final sub = category.subCategories[index];
-                        return CheckboxListTile(
+                        return ListTile(
                           title: Text(
                             sub.title,
                             style: const TextStyle(fontSize: 14, color: textDark),
                           ),
-                          value: sub.isSelected,
-                          activeColor: accentTeal,
-                          onChanged: (bool? value) {
-                            setModalState(() {
-                              sub.isSelected = value ?? false;
-                            });
-                            setState(() {
-                              if (sub.isSelected) {
-                                if (!_selectedSubCategories.contains(sub.title)) {
-                                  _selectedSubCategories.add(sub.title);
-                                }
-                              } else {
-                                _selectedSubCategories.remove(sub.title);
-                              }
-                            });
+                          subtitle: _selectedPlaces[sub.title] == null
+                              ? null
+                              : Text(_selectedPlaces[sub.title]!.name),
+                          trailing: Icon(
+                            sub.isSelected ? Icons.check_circle : Icons.chevron_right,
+                            color: accentTeal,
+                          ),
+                          onTap: () async {
+                            await _pickPlace(sub);
+                            if (context.mounted) setModalState(() {});
                           },
                         );
                       },
@@ -688,6 +710,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               onDeleted: () {
                                 setState(() {
                                   _selectedSubCategories.remove(sub);
+                                  _selectedPlaces.remove(sub);
                                   for (var cat in _mainCategories) {
                                     for (var s in cat.subCategories) {
                                       if (s.title == sub) s.isSelected = false;
@@ -756,7 +779,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               context,
                               MaterialPageRoute(
                                 builder: (context) => WaypointsScreen(
-                                  selectedStops: _selectedSubCategories,
+                                  selectedStops: List.of(_selectedSubCategories),
+                                  selectedPlaces: Map.of(_selectedPlaces),
                                   travelMode: _selectedVehicle,
                                   initialDestination:
                                       _searchController.text.trim(),

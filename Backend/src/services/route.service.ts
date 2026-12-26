@@ -11,6 +11,7 @@ export interface RouteRequestData {
   departureTime?: string;
   minRating?: number;
   openNowOnly?: boolean;
+  selectedPlaces?: (PlaceResult & { subcategory: string })[];
 }
 
 interface ResolvedStop {
@@ -81,7 +82,6 @@ export class RouteService {
     const warnings: string[] = [];
     const unresolvedStops: string[] = [];
 
-    // 1. ✅ Geocode destination + Places lookups PARALLEL
     const destinationPromise = (async () => {
       let destinationCoord: Coord | null = null;
       let destinationName: string | null = null;
@@ -104,6 +104,12 @@ export class RouteService {
     })();
 
     const stopsPromises = selectedStops.map(async (needName) => {
+      // A business the user confirmed is used as is, never searched for again.
+      const pinned = data.selectedPlaces?.find((p) => p.subcategory === needName);
+      if (pinned) {
+        if (pinned.openNow === false) warnings.push(`${pinned.name} was listed as closed when selected.`);
+        return { needName, places: [pinned] as PlaceResult[] };
+      }
       const places = await findNearbyPlaces(
         origin.lat,
         origin.lng,
@@ -123,7 +129,6 @@ export class RouteService {
     const { destinationCoord, destinationName, destinationAddress } = destResult;
     console.log(`[route] Places+Geocode done in ${Date.now() - startTime}ms`);
 
-    // 2. Collect resolved stops
     const resolvedStops: ResolvedStop[] = [];
     for (const { needName, places } of stopsResults) {
       if (places.length === 0) {
@@ -142,16 +147,13 @@ export class RouteService {
       );
     }
 
-    // 3. Top candidate per stop + category
     const rawChosen: ChosenPlace[] = resolvedStops.map((rs) => ({
       ...rs.candidates[0],
       category: rs.needName,
     }));
 
-    // 4. Nearest neighbor order
     const nnOrdered = nearestNeighborOrder(origin, rawChosen);
 
-    // 5. Destination / open-ended handling
     let finalDest: Coord;
     let finalDestPlace: ChosenPlace | null = null;
     let intermediatePlaces: ChosenPlace[];
@@ -191,7 +193,6 @@ export class RouteService {
       lng: p.lng,
     }));
 
-    // 6. One request returns both the fastest and the shorter-distance route.
     const routeStart = Date.now();
     const { shortest: distanceRoute, fastest: timeRoute } = await computeRoutes({
       origin,

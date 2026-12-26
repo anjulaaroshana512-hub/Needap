@@ -2,16 +2,19 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import '../services/api_service.dart';
+import '../models/nearby_place.dart';
 import 'optimized_route_screen.dart';
 
 class WaypointsScreen extends StatefulWidget {
   final List<String> selectedStops;
   final String travelMode;
+  final Map<String, NearbyPlace> selectedPlaces;
   final String initialDestination;
 
   const WaypointsScreen({
     super.key,
     required this.selectedStops,
+    this.selectedPlaces = const {},
     required this.travelMode,
     this.initialDestination = '',
   });
@@ -299,6 +302,7 @@ class _WaypointsScreenState extends State<WaypointsScreen> {
 
     final result = await ApiService.optimizeRoute(
       selectedStops: widget.selectedStops,
+      selectedPlaces: widget.selectedPlaces.values.map((p) => p.json).toList(),
       travelMode: widget.travelMode,
       initialDestination: dest.isEmpty ? null : dest,
       originLat: lat,
@@ -502,7 +506,7 @@ class _WaypointsScreenState extends State<WaypointsScreen> {
                         runSpacing: 6,
                         children: widget.selectedStops
                             .map((s) => Chip(
-                                  label: Text(s,
+                                  label: Text(widget.selectedPlaces[s]?.name ?? s,
                                       style: const TextStyle(fontSize: 12)),
                                   backgroundColor: const Color(0xFFE8F4F4),
                                 ))

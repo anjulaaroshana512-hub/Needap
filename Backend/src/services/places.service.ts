@@ -139,7 +139,6 @@ export async function findNearbyPlaces(
   const minimalMask =
     'places.id,places.displayName,places.location,places.formattedAddress,places.currentOpeningHours.openNow';
 
-  // ✅ Max 2 attempts only (fast fail)
   const attempts: Array<{ body: Record<string, any>; mask: string }> = [
     { body: { ...baseBody, includedType: googleType }, mask: fullMask },
     { body: { ...baseBody }, mask: minimalMask },
@@ -154,7 +153,7 @@ export async function findNearbyPlaces(
           'X-Goog-Api-Key': apiKey,
           'X-Goog-FieldMask': attempt.mask,
         },
-        timeout: 7000, // ⚡ 7s per attempt
+        timeout: 7000,
       });
       data = res.data;
       break;
@@ -162,7 +161,6 @@ export async function findNearbyPlaces(
       const status = err.response?.status;
       const msg = err.response?.data?.error?.message || err.message;
       console.warn(`[places] attempt failed (${status}): ${msg}`);
-      // 429 (quota) නම් තව උත්සාහ කරන්න එපා
       if (status === 429) break;
     }
   }
@@ -218,4 +216,62 @@ export async function findNearbyPlaces(
   }
 
   return filtered.slice(0, 3);
+}
+
+// Subcategories with an exact Google type use Nearby Search; all others use Text Search.
+const EXACT_TYPES: Record<string, string[]> = {
+  'ATM': ['atm'],
+  'Bank Branch': ['bank'],
+  'Supermarket': ['supermarket'],
+  'Mini Mart / Grocery': ['convenience_store', 'grocery_store'],
+  'Fuel Station (Petrol/Diesel)': ['gas_station'],
+  'EV Charging Station': ['electric_vehicle_charging_station'],
+};
+
+export async function searchPlacesByDistance(lat: number, lng: number, subcategory: string, radius = 10000) {
+  const apiKey = process.env.GOOGLE_PLACES_API_KEY || process.env.GOOGLE_MAPS_API_KEY;
+  if (!apiKey) throw new Error('GOOGLE_PLACES_API_KEY not set');
+
+  const types = EXACT_TYPES[subcategory];
+  const circle = { center: { latitude: lat, longitude: lng }, radius };
+  const body = types
+    ? { includedPrimaryTypes: types, maxResultCount: 20, rankPreference: 'DISTANCE', locationRestriction: { circle } }
+    : { textQuery: subcategory, pageSize: 20, rankPreference: 'DISTANCE', locationBias: { circle } };
+
+  const { data } = await axios.post(
+    `https://places.googleapis.com/v1/places:${types ? 'searchNearby' : 'searchText'}`,
+    body,
+    {
+      timeout: 8000,
+      headers: {
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': ['id', 'displayName', 'location', 'formattedAddress', 'primaryTypeDisplayName',
+          'businessStatus', 'rating', 'userRatingCount', 'currentOpeningHours.openNow']
+          .map((f) => `places.${f}`).join(','),
+      },
+    }
+  );
+
+  const sorted = (data.places ?? [])
+    .filter((p: any) => p.location && !String(p.businessStatus ?? '').startsWith('CLOSED'))
+    .map((p: any) => ({
+      placeId: p.id as string,
+      name: (p.displayName?.text ?? subcategory) as string,
+      category: p.primaryTypeDisplayName?.text ?? subcategory,
+      subcategory,
+      lat: p.location.latitude as number,
+      lng: p.location.longitude as number,
+      formattedAddress: p.formattedAddress ?? null,
+      rating: p.rating ?? null,
+      userRatingCount: p.userRatingCount ?? null,
+      openNow: p.currentOpeningHours?.openNow ?? null,
+      distanceM: haversineMeters(lat, lng, p.location.latitude, p.location.longitude),
+    }))
+    .filter((p: any) => p.distanceM <= radius)
+    .sort((a: any, b: any) => a.distanceM - b.distanceM);
+
+  // Drop repeated IDs, and same-named listings within 30 m of each other.
+  return sorted.filter((p: any, i: number) => !sorted.slice(0, i).some((q: any) =>
+    q.placeId === p.placeId ||
+    (q.name.toLowerCase() === p.name.toLowerCase() && haversineMeters(q.lat, q.lng, p.lat, p.lng) < 30)));
 }

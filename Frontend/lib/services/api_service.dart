@@ -32,6 +32,7 @@ class ApiService {
   static Future<Map<String, dynamic>> optimizeRoute({
     required List<String> selectedStops,
     required String travelMode,
+    List<Map<String, dynamic>> selectedPlaces = const [],
     String? initialDestination,
     double? originLat,
     double? originLng,
@@ -41,6 +42,7 @@ class ApiService {
     try {
       final body = <String, dynamic>{
         'selectedStops': selectedStops,
+        'selectedPlaces': selectedPlaces,
         'travelMode': travelMode,
         'initialDestination': initialDestination ?? '',
         'minRating': minRating,

@@ -16,11 +16,21 @@ export const saveAndOptimizeRoute = async (req: Request, res: Response): Promise
       origin,
       minRating = 0,
       openNowOnly = true,
+      selectedPlaces = [],
     } = req.body;
 
     // Validate stops
     if (!Array.isArray(selectedStops) || selectedStops.length === 0) {
       res.status(400).json({ success: false, message: 'Please select at least one stop.' });
+      return;
+    }
+
+    if (
+      !Array.isArray(selectedPlaces) ||
+      !selectedPlaces.every((p: any) => isCoord(p) && typeof (p as any).placeId === 'string' &&
+        typeof (p as any).name === 'string' && typeof (p as any).subcategory === 'string')
+    ) {
+      res.status(400).json({ success: false, message: 'Invalid selectedPlaces.' });
       return;
     }
 
@@ -33,25 +43,22 @@ export const saveAndOptimizeRoute = async (req: Request, res: Response): Promise
       return;
     }
 
-    // Validate origin (කලින් frontend එකෙන් origin එව්වේ නැත්නම් default වශයෙන් Colombo ගන්නවා)
     const validOrigin = origin && origin.lat && origin.lng ? origin : { lat: 6.9271, lng: 79.8612 };
 
-    // Google API එකට අලුත් request format එකට යවනවා
     const optimizationResult = await RouteService.calculateOptimizedRoutes({
       userId,
       origin: validOrigin,
       selectedStops,
+      selectedPlaces,
       destination: initialDestination || undefined,
       travelMode,
       minRating,
       openNowOnly,
     });
 
-    // Save to DB (best-effort)
     let savedRouteId: unknown = null;
     if (mongoose.connection.readyState === 1) {
       try {
-        // route එකේ පළවෙනි එක (Time-Optimized) DB එකේ save කරනවා
         const bestRoute =
           optimizationResult.routes.find((r: any) => r.isBestValue) ||
           optimizationResult.routes[0];
@@ -94,14 +101,9 @@ const isCoord = (c: any): c is Coord =>
   Math.abs(c.lat) <= 90 &&
   Math.abs(c.lng) <= 180;
 
-// Per-client throttle, so a faulty client cannot run up the Routes API bill.
 const REROUTE_MIN_INTERVAL_MS = 8000;
 const lastReroute = new Map<string, number>();
 
-/**
- * Recalculates the rest of an active journey from the current position.
- * Stops are visited in the order given; nothing is searched or reordered.
- */
 export const reroute = async (req: Request, res: Response): Promise<void> => {
   const { origin, heading, travelMode, objective, stops } = req.body ?? {};
 
